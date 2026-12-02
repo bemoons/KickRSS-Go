@@ -568,11 +568,13 @@ func UpdateEntryClassification(entryID int, categoryID int, attention string) er
 }
 
 func ResetUncategorizedEntriesClassification() error {
+	cutoff14d := time.Now().UTC().AddDate(0, 0, -14).Format(time.RFC3339)
 	_, err := db.DB.Exec(`
 		UPDATE entries
 		SET classified_at = NULL
 		WHERE category_id IN (SELECT id FROM categories WHERE is_default = 1)
-	`)
+		  AND fetched_at >= ?
+	`, cutoff14d)
 	return err
 }
 

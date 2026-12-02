@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"log"
+	"sort"
 	"strings"
 	"time"
 
@@ -24,92 +25,96 @@ func RunMaintenanceForFeed(feedID int) ([]map[string]interface{}, error) {
 		return nil, nil
 	}
 
-	recentUncategorized, err := crud.GetRecentUncategorizedEntries(feedID, 14)
-	if err != nil || len(recentUncategorized) == 0 {
-		log.Printf("[Maintenance] No recent uncategorized entries for feed %d", feedID)
-		return nil, nil
-	}
-
-	log.Printf("[Maintenance] Found %d recent uncategorized entries for feed %d", len(recentUncategorized), feedID)
-
-	var entriesList []map[string]interface{}
-	allowedIDs := make(map[int]bool)
-	for _, row := range recentUncategorized {
-		entriesList = append(entriesList, map[string]interface{}{
-			"id":    row.ID,
-			"title": row.Title,
-		})
-		allowedIDs[row.ID] = true
-	}
-
-	promotions, err := IdentifyPromotableTopics(entriesList, promoteThreshold)
-	if err != nil {
-		log.Printf("[Maintenance] AI identified no topics for promotion for feed %d: %s", feedID, err)
-		return nil, err
-	}
-
 	var results []map[string]interface{}
 
-	for _, promo := range promotions {
-		categoryName := strings.TrimSpace(promo.CategoryName)
-		if categoryName == "" || categoryName == "未归类" || len(promo.EntryIDs) == 0 {
-			continue
+	// Step 1: Promote recurring topics from recent uncategorized entries
+	recentUncategorized, err := crud.GetRecentUncategorizedEntries(feedID, 14)
+	if err != nil {
+		log.Printf("[Maintenance] Failed to fetch recent uncategorized entries for feed %d: %s", feedID, err)
+	} else if len(recentUncategorized) == 0 {
+		log.Printf("[Maintenance] No recent uncategorized entries for feed %d", feedID)
+	} else {
+		log.Printf("[Maintenance] Found %d recent uncategorized entries for feed %d", len(recentUncategorized), feedID)
+
+		var entriesList []map[string]interface{}
+		allowedIDs := make(map[int]bool)
+		for _, row := range recentUncategorized {
+			entriesList = append(entriesList, map[string]interface{}{
+				"id":    row.ID,
+				"title": row.Title,
+			})
+			allowedIDs[row.ID] = true
 		}
 
-		// Filter valid IDs belonging to recent list
-		var validIDs []int
-		for _, eid := range promo.EntryIDs {
-			var intID int
-			switch v := eid.(type) {
-			case float64:
-				intID = int(v)
-			case int:
-				intID = v
-			case int64:
-				intID = int(v)
+		promotions, errPromo := IdentifyPromotableTopics(entriesList, promoteThreshold)
+		if errPromo != nil {
+			log.Printf("[Maintenance] AI topic promotion failed for feed %d: %s", feedID, errPromo)
+		} else {
+			for _, promo := range promotions {
+				categoryName := strings.TrimSpace(promo.CategoryName)
+				if categoryName == "" || categoryName == "未归类" || len(promo.EntryIDs) == 0 {
+					continue
+				}
+
+				// Filter valid IDs belonging to recent list
+				var validIDs []int
+				for _, eid := range promo.EntryIDs {
+					var intID int
+					switch v := eid.(type) {
+					case float64:
+						intID = int(v)
+					case int:
+						intID = v
+					case int64:
+						intID = int(v)
+					}
+					if allowedIDs[intID] {
+						validIDs = append(validIDs, intID)
+					}
+				}
+
+				if len(validIDs) < promoteThreshold {
+					log.Printf("[Maintenance] Skipping promotion of '%s' because valid entry count (%d) is below threshold (%d)", categoryName, len(validIDs), promoteThreshold)
+					continue
+				}
+
+				log.Printf("[Maintenance] Promoting category '%s' with %d entries for feed %d", categoryName, len(validIDs), feedID)
+
+				// Save to DB and move entries
+				var categoryID int
+				err := db.DB.QueryRow("SELECT id FROM categories WHERE feed_id = ? AND name = ?", feedID, categoryName).Scan(&categoryID)
+				if err == sql.ErrNoRows {
+					now := time.Now().UTC().Format(time.RFC3339)
+					res, errInsert := db.DB.Exec("INSERT INTO categories (feed_id, name, is_default, created_at) VALUES (?, ?, 0, ?)", feedID, categoryName, now)
+					if errInsert != nil {
+						log.Printf("[Maintenance] Failed to insert category '%s': %s", categoryName, errInsert)
+						continue
+					}
+					lastID, _ := res.LastInsertId()
+					categoryID = int(lastID)
+				}
+
+				moved, errMove := crud.MoveEntriesToCategory(validIDs, categoryID)
+				if errMove != nil {
+					log.Printf("[Maintenance] Failed to move entries to category: %s", errMove)
+					continue
+				}
+
+				results = append(results, map[string]interface{}{
+					"category_name": categoryName,
+					"category_id":   categoryID,
+					"moved_count":   moved,
+				})
 			}
-			if allowedIDs[intID] {
-				validIDs = append(validIDs, intID)
-			}
 		}
-
-		if len(validIDs) < promoteThreshold {
-			log.Printf("[Maintenance] Skipping promotion of '%s' because valid entry count (%d) is below threshold (%d)", categoryName, len(validIDs), promoteThreshold)
-			continue
-		}
-
-		log.Printf("[Maintenance] Promoting category '%s' with %d entries for feed %d", categoryName, len(validIDs), feedID)
-
-		// Save to DB and move entries
-		var categoryID int
-		err := db.DB.QueryRow("SELECT id FROM categories WHERE feed_id = ? AND name = ?", feedID, categoryName).Scan(&categoryID)
-		if err == sql.ErrNoRows {
-			now := time.Now().UTC().Format(time.RFC3339)
-			res, errInsert := db.DB.Exec("INSERT INTO categories (feed_id, name, is_default, created_at) VALUES (?, ?, 0, ?)", feedID, categoryName, now)
-			if errInsert != nil {
-				log.Printf("[Maintenance] Failed to insert category '%s': %s", categoryName, errInsert)
-				continue
-			}
-			lastID, _ := res.LastInsertId()
-			categoryID = int(lastID)
-		}
-
-		moved, errMove := crud.MoveEntriesToCategory(validIDs, categoryID)
-		if errMove != nil {
-			log.Printf("[Maintenance] Failed to move entries to category: %s", errMove)
-			continue
-		}
-
-		results = append(results, map[string]interface{}{
-			"category_name": categoryName,
-			"category_id":   categoryID,
-			"moved_count":   moved,
-		})
 	}
 
-	// Clean up duplicate and empty categories
+	// Step 2: Always run duplicate merging, stale category retirement, and empty category cleanup
 	if err := MergeDuplicateCategories(feedID); err != nil {
 		log.Printf("[Maintenance] Failed to merge duplicate categories for feed %d: %s", feedID, err)
+	}
+	if err := RetireStaleCategories(feedID); err != nil {
+		log.Printf("[Maintenance] Failed to retire stale categories for feed %d: %s", feedID, err)
 	}
 	if err := crud.CleanEmptyCategories(feedID); err != nil {
 		log.Printf("[Maintenance] Failed to clean empty categories for feed %d: %s", feedID, err)
@@ -177,6 +182,177 @@ func MergeDuplicateCategories(feedID int) error {
 
 			// Update map
 			delete(catMap, sourceName)
+		}
+	}
+
+	return nil
+}
+
+// RetireStaleCategories retires inactive / outdated niche drawers (older than 14 days)
+// and uses AI to merge their historical entries into the closest evergreen category.
+func RetireStaleCategories(feedID int) error {
+	log.Printf("[Maintenance] Checking stale categories to retire for feed %d", feedID)
+
+	nowUTC := time.Now().UTC()
+	nowStr := nowUTC.Format(time.RFC3339)
+	cutoff14d := nowUTC.AddDate(0, 0, -14).Format(time.RFC3339)
+	cutoff7d := nowUTC.AddDate(0, 0, -7).Format(time.RFC3339)
+
+	rows, err := db.DB.Query(`
+		SELECT c.id, c.name, COALESCE(c.created_at, ''),
+		       SUM(CASE WHEN e.fetched_at >= ? THEN 1 ELSE 0 END) as d14,
+		       SUM(CASE WHEN e.fetched_at >= ? THEN 1 ELSE 0 END) as d7
+		FROM categories c
+		LEFT JOIN entries e ON e.category_id = c.id
+		WHERE c.feed_id = ? AND c.is_default = 0
+		GROUP BY c.id
+	`, cutoff14d, cutoff7d, feedID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	type catStat struct {
+		id        int
+		name      string
+		createdAt string
+		d14       int
+		d7        int
+		isOld     bool
+		retire    bool
+	}
+	var stats []catStat
+	total14d := 0
+	for rows.Next() {
+		var s catStat
+		if err := rows.Scan(&s.id, &s.name, &s.createdAt, &s.d14, &s.d7); err == nil {
+			s.isOld = s.createdAt != "" && s.createdAt < cutoff14d
+			total14d += s.d14
+			stats = append(stats, s)
+		}
+	}
+	rows.Close()
+
+	// Always keep at least 3 custom categories
+	if len(stats) <= 3 {
+		return nil
+	}
+
+	// Mark stale categories that are older than the 14-day protection period
+	keepCount := len(stats)
+	for i := range stats {
+		if !stats[i].isOld {
+			continue
+		}
+		isAbsLow := stats[i].d14 < 3 || (stats[i].d7 == 0 && stats[i].d14 < 12)
+		isRelLow := total14d >= 100 && stats[i].d14 < 15 && float64(stats[i].d14)/float64(total14d) < 0.01
+		if (isAbsLow || isRelLow) && keepCount > 3 {
+			stats[i].retire = true
+			keepCount--
+		}
+	}
+
+	// Cap active custom drawers at max 12 by retiring the lowest-activity old categories
+	const maxEvergreenDrawers = 12
+	if keepCount > maxEvergreenDrawers {
+		var excessIndices []int
+		for i := range stats {
+			if !stats[i].retire && stats[i].isOld {
+				excessIndices = append(excessIndices, i)
+			}
+		}
+		sort.Slice(excessIndices, func(a, b int) bool {
+			return stats[excessIndices[a]].d14 < stats[excessIndices[b]].d14
+		})
+		for _, idx := range excessIndices {
+			if keepCount <= maxEvergreenDrawers {
+				break
+			}
+			stats[idx].retire = true
+			keepCount--
+		}
+	}
+
+	var staleList []catStat
+	var evergreenNames []string
+	evergreenMap := make(map[string]int)
+	evergreenLowerMap := make(map[string]int)
+
+	for _, s := range stats {
+		if s.retire {
+			staleList = append(staleList, s)
+		} else {
+			evergreenNames = append(evergreenNames, s.name)
+			evergreenMap[s.name] = s.id
+			evergreenLowerMap[strings.ToLower(s.name)] = s.id
+		}
+	}
+
+	if len(staleList) == 0 || len(evergreenNames) == 0 {
+		return nil
+	}
+
+	defaultCatID, err := crud.GetDefaultCategory(feedID)
+	if err != nil {
+		return err
+	}
+
+	var staleNames []string
+	for _, s := range staleList {
+		staleNames = append(staleNames, s.name)
+	}
+
+	log.Printf("[Maintenance] Feed %d retiring %d stale categories: %v -> evergreen pool: %v", feedID, len(staleNames), staleNames, evergreenNames)
+
+	mappings, err := MapStaleCategoriesToEvergreen(staleNames, evergreenNames)
+	if err != nil {
+		log.Printf("[Maintenance] AI mapping for stale categories failed for feed %d (will fallback to 未归类): %s", feedID, err)
+	}
+
+	targetBySource := make(map[string]string)
+	for _, m := range mappings {
+		src := strings.TrimSpace(m.Source)
+		tgt := strings.TrimSpace(m.Target)
+		if src != "" && tgt != "" {
+			targetBySource[src] = tgt
+		}
+	}
+
+	for _, s := range staleList {
+		targetID := defaultCatID
+		targetLabel := "未归类"
+		if tgtName, ok := targetBySource[s.name]; ok && tgtName != "未归类" {
+			if tid, ok2 := evergreenMap[tgtName]; ok2 {
+				targetID = tid
+				targetLabel = tgtName
+			} else if tid, ok3 := evergreenLowerMap[strings.ToLower(tgtName)]; ok3 {
+				targetID = tid
+				targetLabel = tgtName
+			}
+		}
+
+		log.Printf("[Maintenance] Retiring stale category '%s' (id=%d, d14=%d, d7=%d) -> merging into '%s' (id=%d) for feed %d",
+			s.name, s.id, s.d14, s.d7, targetLabel, targetID, feedID)
+
+		tx, errTx := db.DB.Begin()
+		if errTx != nil {
+			log.Printf("[Maintenance] Failed to begin tx retiring category %d: %s", s.id, errTx)
+			continue
+		}
+		_, errTx = tx.Exec("UPDATE entries SET category_id = ?, classified_at = COALESCE(classified_at, ?) WHERE category_id = ?", targetID, nowStr, s.id)
+		if errTx != nil {
+			tx.Rollback()
+			log.Printf("[Maintenance] Failed to move entries from stale category %d: %s", s.id, errTx)
+			continue
+		}
+		_, errTx = tx.Exec("DELETE FROM categories WHERE id = ?", s.id)
+		if errTx != nil {
+			tx.Rollback()
+			log.Printf("[Maintenance] Failed to delete stale category %d: %s", s.id, errTx)
+			continue
+		}
+		if errTx = tx.Commit(); errTx != nil {
+			log.Printf("[Maintenance] Failed to commit retirement of category %d: %s", s.id, errTx)
 		}
 	}
 
@@ -467,12 +643,14 @@ func RunAllFeedsMaintenance() (map[int][]map[string]interface{}, error) {
 	return report, nil
 }
 
-// Reset classification for all uncategorized entries back to NULL so classifier can re-run
+// Reset classification for recent uncategorized entries (last 14 days) so classifier can re-run without re-classifying old archives
 func ResetUncategorizedEntriesClassification() error {
+	cutoff14d := time.Now().UTC().AddDate(0, 0, -14).Format(time.RFC3339)
 	_, err := db.DB.Exec(`
 		UPDATE entries
 		SET classified_at = NULL
 		WHERE category_id IN (SELECT id FROM categories WHERE is_default = 1)
-	`)
+		  AND fetched_at >= ?
+	`, cutoff14d)
 	return err
 }

@@ -716,6 +716,55 @@ func IdentifyDuplicateCategories(categoryNames []string) ([]CategoryMerge, error
 	return respObj.Merges, nil
 }
 
+func MapStaleCategoriesToEvergreen(staleNames []string, evergreenNames []string) ([]CategoryMerge, error) {
+	if len(staleNames) == 0 || len(evergreenNames) == 0 {
+		return nil, nil
+	}
+
+	prompt := `你是一个 RSS 抽屉分类管理器。下面给出两组分类抽屉：
+1. 【待撤销的冷门/过气抽屉】：这些抽屉近期已几乎没有新文章，需要撤销以保持目录精简。
+2. 【保留的常青大类抽屉】：这些是当前活跃的核心分类抽屉。
+
+请为每一个【待撤销抽屉】挑选一个语义最相近、最合适的【常青大类抽屉】作为归并目标（Target）。
+规则：
+- target 必须严格从【常青大类抽屉】列表中原样选取（一字不差），如果确实完全不相关则填写 "未归类"。
+- 每一个待撤销抽屉都必须给出一条映射记录。
+
+请直接输出一个 JSON 对象，其中包含 key "merges"，格式形如：
+{
+  "merges": [
+    {"source": "待撤销抽屉名A", "target": "常青大类抽屉名B"}
+  ]
+}`
+
+	userContent := fmt.Sprintf("【待撤销的冷门/过气抽屉】：\n%s\n\n【保留的常青大类抽屉】：\n%s",
+		strings.Join(staleNames, "\n"),
+		strings.Join(evergreenNames, "\n"),
+	)
+
+	messages := []ChatMessage{
+		{Role: "system", Content: prompt},
+		{Role: "user", Content: userContent},
+	}
+
+	content, err := CallChatCompletion(messages, "classify", true)
+	if err != nil {
+		return nil, err
+	}
+
+	cleaned := cleanJSONString(content)
+	type CategoryMergesResponse struct {
+		Merges []CategoryMerge `json:"merges"`
+	}
+	var respObj CategoryMergesResponse
+	if err := json.Unmarshal([]byte(cleaned), &respObj); err != nil {
+		log.Printf("[AI] Failed to parse stale category mapping JSON: %s. Raw: %s", err, content)
+		return nil, err
+	}
+
+	return respObj.Merges, nil
+}
+
 type UserInterestSnapshot struct {
 	AttentionGuide    string                   `json:"attention_guide"`
 	HighInterest      []map[string]interface{} `json:"high_interest"`

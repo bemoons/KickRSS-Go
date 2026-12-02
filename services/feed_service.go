@@ -725,8 +725,25 @@ func SyncResetFeedCategoriesStep1(feedID int) (bool, error) {
 		return false, err
 	}
 
-	// Move entries back to default category and clear classified_at
-	_, err = tx.Exec("UPDATE entries SET category_id = ?, classified_at = NULL WHERE feed_id = ?", defaultCatID, feedID)
+	// Move all entries back to default category while keeping historical entries marked as classified
+	// so old archives won't repeatedly consume LLM tokens on subsequent refresh ticks.
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	_, err = tx.Exec("UPDATE entries SET category_id = ?, classified_at = COALESCE(classified_at, ?) WHERE feed_id = ?", defaultCatID, nowStr, feedID)
+	if err != nil {
+		return false, err
+	}
+
+	// Only clear classified_at for the latest 200 entries so they get re-classified into the new categories
+	_, err = tx.Exec(`
+		UPDATE entries
+		SET classified_at = NULL
+		WHERE id IN (
+			SELECT id FROM entries
+			WHERE feed_id = ?
+			ORDER BY published_at DESC, id DESC
+			LIMIT 200
+		)
+	`, feedID)
 	if err != nil {
 		return false, err
 	}
